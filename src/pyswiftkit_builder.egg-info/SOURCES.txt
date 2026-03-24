@@ -1,0 +1,10 @@
+pyproject.toml
+src/pyswiftkit_builder/__init__.py
+src/pyswiftkit_builder/_android.py
+src/pyswiftkit_builder/_config.py
+src/pyswiftkit_builder/_swift_build.py
+src/pyswiftkit_builder.egg-info/PKG-INFO
+src/pyswiftkit_builder.egg-info/SOURCES.txt
+src/pyswiftkit_builder.egg-info/dependency_links.txt
+src/pyswiftkit_builder.egg-info/requires.txt
+src/pyswiftkit_builder.egg-info/top_level.txt
