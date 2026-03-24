@@ -49,16 +49,24 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
         "CPATH": include_dir,
     }
     names = [p.name for p in products]
-    cmd = [
+    build_cmd = [
         "swift", "build",
         "-c", config.build_config,
         *[arg for name in names for arg in ("--product", name)],
         *config.extra_swift_flags,
     ]
     print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}  CPATH={include_dir}")
-    subprocess.check_call(cmd, cwd=project_dir, env=env)
+    subprocess.check_call(build_cmd, cwd=project_dir, env=env)
 
-    build_dir = project_dir / ".build" / config.build_config
+    # Ask SPM for the real bin path — avoids relying on the .build/release symlink
+    # which may not exist when cross-compiling for a different arch on macOS.
+    bin_path_raw = subprocess.check_output(
+        ["swift", "build", "-c", config.build_config, "--show-bin-path"],
+        cwd=project_dir, env=env, text=True,
+    ).strip()
+    build_dir = Path(bin_path_raw)
+    print(f"[pyswiftkit-builder] bin path: {build_dir}")
+
     for product in products:
         src = build_dir / f"lib{product.name}.dylib"
         dst = _install(project_dir, src, product, config.source_dir)
