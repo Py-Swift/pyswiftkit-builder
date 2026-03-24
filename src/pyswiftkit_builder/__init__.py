@@ -76,10 +76,14 @@ def build_wheel(
     config_settings: dict | None = None,
     metadata_directory: str | None = None,
 ) -> str:
-    """Build a platform wheel: swift build → copy artifact → setuptools wheel."""
-    _swift_step()
+    """Build a platform wheel: swift build → copy artifact → setuptools wheel → inject."""
+    project_dir, config = _swift_step()
+    _force_platform_wheel()
     from setuptools.build_meta import build_wheel as _st
-    return _st(wheel_directory, config_settings, metadata_directory)
+    wheel_name = _st(wheel_directory, config_settings, metadata_directory)
+    from ._swift_build import inject_artifacts
+    inject_artifacts(Path(wheel_directory) / wheel_name, config, project_dir)
+    return wheel_name
 
 
 def build_editable(
@@ -87,20 +91,45 @@ def build_editable(
     config_settings: dict | None = None,
     metadata_directory: str | None = None,
 ) -> str:
-    """Editable install (PEP 660): swift build → copy artifact → setuptools editable."""
-    _swift_step()
+    """Editable install (PEP 660): swift build → copy artifact → setuptools editable → inject."""
+    project_dir, config = _swift_step()
+    _force_platform_wheel()
     from setuptools.build_meta import build_editable as _st
-    return _st(wheel_directory, config_settings, metadata_directory)
+    wheel_name = _st(wheel_directory, config_settings, metadata_directory)
+    from ._swift_build import inject_artifacts
+    inject_artifacts(Path(wheel_directory) / wheel_name, config, project_dir)
+    return wheel_name
 
 
 # ---------------------------------------------------------------------------
 # Internal
 # ---------------------------------------------------------------------------
 
-def _swift_step() -> None:
+def _swift_step() -> tuple:
     from ._config import read_config
     from ._swift_build import build_swift
 
     project_dir = Path.cwd()
     config = read_config(project_dir)
+
+    # Wipe setuptools' incremental build cache so stale .pyi files copied from
+    # a previous run don't end up re-packaged into the wheel.
+    build_lib = project_dir / "build"
+    if build_lib.exists():
+        import shutil
+        shutil.rmtree(build_lib)
+
     build_swift(project_dir, config)
+    return project_dir, config
+
+
+def _force_platform_wheel() -> None:
+    """Patch setuptools so bdist_wheel emits a platform-specific wheel.
+
+    Swift extensions are compiled native dylibs — not pure Python — but
+    setuptools has no Extension objects to inspect, so it would default to a
+    ``py3-none-any`` tag.  Reporting ``has_ext_modules() → True`` is the
+    minimal, non-invasive way to flip bdist_wheel into binary-wheel mode.
+    """
+    import setuptools
+    setuptools.Distribution.has_ext_modules = lambda self: True  # type: ignore[method-assign]

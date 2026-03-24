@@ -34,7 +34,10 @@ def build_swift(project_dir: Path, config: PSKConfig) -> None:
         _build_android(project_dir, config, products, plat)
     else:
         _build_macos(project_dir, config, products)
-        _maybe_run_pyi_plugin(project_dir, config)
+        # .pyi stubs only make sense for desktop installs (venv autocomplete).
+        # Skip when DISABLE_PYI is set (any non-empty value) or on non-mac targets.
+        if not os.environ.get("DISABLE_PYI"):
+            _maybe_run_pyi_plugin(project_dir, config)
 
 
 # ---------------------------------------------------------------------------
@@ -49,10 +52,12 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
         "CPATH": include_dir,
     }
     names = [p.name for p in products]
+    # Build the whole package (no --product filter) so SPM produces all library
+    # dylibs even when its incremental-build cache has stale state from a
+    # previous build targeting a different architecture.
     build_cmd = [
         "swift", "build",
         "-c", config.build_config,
-        *[arg for name in names for arg in ("--product", name)],
         *config.extra_swift_flags,
     ]
     print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}  CPATH={include_dir}")
@@ -67,10 +72,15 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
     build_dir = Path(bin_path_raw)
     print(f"[pyswiftkit-builder] bin path: {build_dir}")
 
+    # Compute rpath: depth = how many dirs deep the .so will sit in site-packages.
+    # "src"             → depth 0 → @loader_path/pyswiftkit
+    # "src/macos_demos" → depth 1 → @loader_path/../pyswiftkit
+    rpath = _pyswiftkit_rpath(config.source_dir)
+
     for product in products:
         src = build_dir / f"lib{product.name}.dylib"
         dst = _install(project_dir, src, product, config.source_dir)
-        _add_rpath_macos(dst)
+        _add_rpath_macos(dst, rpath)
 
 
 # ---------------------------------------------------------------------------
@@ -165,24 +175,34 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
 # ---------------------------------------------------------------------------
 
 def _install(project_dir: Path, src: Path, product: _Product, source_dir: str) -> Path:
-    """Copy artifact into <source_dir>/<package_dir>/<install_as> and return the path."""
+    """Copy artifact flat into <source_dir>/<install_as> and return the path."""
     base = project_dir / source_dir if source_dir else project_dir
-    pkg_dir = base / product.package_dir
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    dst = pkg_dir / product.install_as
+    base.mkdir(parents=True, exist_ok=True)
+    dst = base / product.install_as
     shutil.copy2(src, dst)
     print(f"[pyswiftkit-builder] copied {src.name} → {dst.relative_to(project_dir)}")
     return dst
 
 
-def _add_rpath_macos(lib: Path) -> None:
-    """Add @loader_path/../pyswiftkit rpath so the .dylib finds libPySwiftKit.dylib
-    in the pyswiftkit package directory at runtime:
-      site-packages/demomodule/demomodule.so
-      @loader_path  =  site-packages/demomodule/
-      @loader_path/../pyswiftkit  =  site-packages/pyswiftkit/  ✓
+_SRC_ROOTS = {"src", "lib", "source", "sources"}
+
+
+def _pyswiftkit_rpath(source_dir: str) -> str:
+    """Compute the @loader_path-relative rpath to pyswiftkit/ based on how deep
+    the .so files will sit inside site-packages.
+
+    source_dir depth examples (after stripping the source root):
+      "src"              → depth 0 → @loader_path/pyswiftkit
+      "src/macos_demos"  → depth 1 → @loader_path/../pyswiftkit
     """
-    rpath = "@loader_path/../pyswiftkit"
+    sd_parts = Path(source_dir).parts if source_dir else ()
+    prefix_parts = sd_parts[1:] if sd_parts and sd_parts[0] in _SRC_ROOTS else sd_parts
+    ups = "../" * len(prefix_parts)
+    return f"@loader_path/{ups}pyswiftkit"
+
+
+def _add_rpath_macos(lib: Path, rpath: str) -> None:
+    """Add rpath to lib so it can find libPySwiftKit.dylib at runtime."""
     subprocess.check_call(
         ["install_name_tool", "-add_rpath", rpath, str(lib)],
         # suppress "already exists" warning on incremental rebuilds
@@ -208,7 +228,13 @@ def _maybe_run_pyi_plugin(project_dir: Path, config: PSKConfig) -> None:
         return
 
     # The plugin's default output dir is src/ but we use source_dir if set.
-    out_dir = str(project_dir / config.source_dir) if config.source_dir else str(project_dir / "src")
+    out_dir_path = project_dir / config.source_dir if config.source_dir else project_dir / "src"
+    out_dir = str(out_dir_path)
+
+    # Remove stale .pyi files flat — no per-product subdirs in new layout.
+    for stale in out_dir_path.glob("*.pyi"):
+        stale.unlink()
+
     print(f"[pyswiftkit-builder] running PyiFileGenerator → {out_dir}")
     subprocess.check_call(
         [
@@ -219,3 +245,70 @@ def _maybe_run_pyi_plugin(project_dir: Path, config: PSKConfig) -> None:
         ],
         cwd=project_dir,
     )
+
+
+# ---------------------------------------------------------------------------
+# Wheel injection
+# ---------------------------------------------------------------------------
+
+def inject_artifacts(wheel_path: Path, config: PSKConfig, project_dir: Path) -> None:
+    """Open the already-built wheel and inject .so / .pyi files at the correct paths.
+
+    Wheel install prefix is derived from source_dir:
+      "src"             → ""            (files at wheel root)
+      "src/macos_demos" → "macos_demos" (files under macos_demos/)
+    """
+    import base64
+    import hashlib
+    import zipfile
+
+    source_dir = project_dir / config.source_dir if config.source_dir else project_dir
+
+    sd_parts = Path(config.source_dir).parts if config.source_dir else ()
+    prefix_parts = sd_parts[1:] if sd_parts and sd_parts[0] in _SRC_ROOTS else sd_parts
+    wheel_prefix = "/".join(prefix_parts) + "/" if prefix_parts else ""
+
+    artifacts = sorted(source_dir.glob("*.so")) + sorted(source_dir.glob("*.pyi"))
+    if not artifacts:
+        return
+
+    tmp = wheel_path.with_suffix(".tmp.whl")
+    with zipfile.ZipFile(wheel_path, "r") as zin, \
+         zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+
+        record_name = None
+        records: list[str] = []
+
+        # Copy existing entries (skip RECORD — we'll rewrite it)
+        for item in zin.infolist():
+            if item.filename.endswith("/RECORD"):
+                record_name = item.filename
+                continue
+            data = zin.read(item.filename)
+            zout.writestr(item, data)
+            digest = base64.urlsafe_b64encode(
+                hashlib.sha256(data).digest()
+            ).rstrip(b"=").decode()
+            records.append(f"{item.filename},sha256={digest},{len(data)}")
+
+        existing_names = {r.split(",")[0] for r in records}
+
+        # Inject binary artifacts
+        for fpath in artifacts:
+            arc_name = wheel_prefix + fpath.name
+            if arc_name in existing_names:
+                continue  # already present from setuptools package-data pickup
+            data = fpath.read_bytes()
+            zout.writestr(arc_name, data)
+            digest = base64.urlsafe_b64encode(
+                hashlib.sha256(data).digest()
+            ).rstrip(b"=").decode()
+            records.append(f"{arc_name},sha256={digest},{len(data)}")
+            print(f"[pyswiftkit-builder] wheel inject: {arc_name}")
+
+        # Write updated RECORD
+        if record_name:
+            record_content = "".join(f"{r}\n" for r in records) + f"{record_name},,\n"
+            zout.writestr(record_name, record_content)
+
+    tmp.replace(wheel_path)
