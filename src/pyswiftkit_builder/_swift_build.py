@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import shutil
 import subprocess
 import sysconfig
@@ -52,35 +53,85 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
         "CPATH": include_dir,
     }
     names = [p.name for p in products]
-    # Build the whole package (no --product filter) so SPM produces all library
-    # dylibs even when its incremental-build cache has stale state from a
-    # previous build targeting a different architecture.
-    build_cmd = [
-        "swift", "build",
-        "-c", config.build_config,
-        *config.extra_swift_flags,
-    ]
-    print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}  CPATH={include_dir}")
-    subprocess.check_call(build_cmd, cwd=project_dir, env=env)
 
-    # Ask SPM for the real bin path — avoids relying on the .build/release symlink
-    # which may not exist when cross-compiling for a different arch on macOS.
-    bin_path_raw = subprocess.check_output(
-        ["swift", "build", "-c", config.build_config, "--show-bin-path"],
-        cwd=project_dir, env=env, text=True,
-    ).strip()
-    build_dir = Path(bin_path_raw)
-    print(f"[pyswiftkit-builder] bin path: {build_dir}")
+    # Determine target arch(es). cibuildwheel sets ARCHFLAGS="-arch <arch>"
+    # (or two -arch entries for universal2). Fall back to the sysconfig platform
+    # tag when building outside cibuildwheel.
+    archflags = os.environ.get("ARCHFLAGS", "")
+    target_arches = re.findall(r"-arch\s+(\S+)", archflags)
+    if not target_arches:
+        plat_arch = sysconfig.get_platform().split("-")[-1]
+        if plat_arch == "universal2":
+            target_arches = ["arm64", "x86_64"]
+        elif plat_arch in ("arm64", "x86_64"):
+            target_arches = [plat_arch]
+        else:
+            target_arches = []
 
     # Compute rpath: depth = how many dirs deep the .so will sit in site-packages.
     # "src"             → depth 0 → @loader_path/pyswiftkit
     # "src/macos_demos" → depth 1 → @loader_path/../pyswiftkit
     rpath = _pyswiftkit_rpath(config.source_dir)
 
-    for product in products:
-        src = build_dir / f"lib{product.name}.dylib"
-        dst = _install(project_dir, src, product, config.source_dir)
-        _add_rpath_macos(dst, rpath)
+    if len(target_arches) <= 1:
+        # Single arch (or host arch when target_arches is empty).
+        # Build the whole package (no --product filter) so SPM produces all
+        # library dylibs even when its incremental-build cache has stale state.
+        build_cmd = [
+            "swift", "build",
+            "-c", config.build_config,
+            *config.extra_swift_flags,
+        ]
+        if target_arches:
+            build_cmd += ["--arch", target_arches[0]]
+        print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}  arch={target_arches or 'host'}  CPATH={include_dir}")
+        subprocess.check_call(build_cmd, cwd=project_dir, env=env)
+
+        # Ask SPM for the real bin path — avoids relying on the .build/release
+        # symlink which may not exist when targeting a different arch on macOS.
+        show_bin_cmd = ["swift", "build", "-c", config.build_config, "--show-bin-path"]
+        if target_arches:
+            show_bin_cmd += ["--arch", target_arches[0]]
+        bin_path_raw = subprocess.check_output(
+            show_bin_cmd, cwd=project_dir, env=env, text=True,
+        ).strip()
+        build_dir = Path(bin_path_raw)
+        print(f"[pyswiftkit-builder] bin path: {build_dir}")
+
+        for product in products:
+            src = build_dir / f"lib{product.name}.dylib"
+            dst = _install(project_dir, src, product, config.source_dir)
+            _add_rpath_macos(dst, rpath)
+    else:
+        # universal2: build each slice then lipo together.
+        slice_dirs: list[Path] = []
+        for arch in target_arches:
+            build_cmd = [
+                "swift", "build",
+                "-c", config.build_config,
+                "--arch", arch,
+                *config.extra_swift_flags,
+            ]
+            print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}  arch={arch}  CPATH={include_dir}")
+            subprocess.check_call(build_cmd, cwd=project_dir, env=env)
+
+            bin_path_raw = subprocess.check_output(
+                ["swift", "build", "-c", config.build_config, "--arch", arch, "--show-bin-path"],
+                cwd=project_dir, env=env, text=True,
+            ).strip()
+            slice_dirs.append(Path(bin_path_raw))
+            print(f"[pyswiftkit-builder] bin path ({arch}): {bin_path_raw}")
+
+        base = project_dir / config.source_dir if config.source_dir else project_dir
+        base.mkdir(parents=True, exist_ok=True)
+        for product in products:
+            slices = [d / f"lib{product.name}.dylib" for d in slice_dirs]
+            dst = base / product.install_as
+            subprocess.check_call(
+                ["lipo", "-create", *[str(s) for s in slices], "-output", str(dst)]
+            )
+            print(f"[pyswiftkit-builder] lipo {[s.name for s in slices]} → {dst.relative_to(project_dir)}")
+            _add_rpath_macos(dst, rpath)
 
 
 # ---------------------------------------------------------------------------
