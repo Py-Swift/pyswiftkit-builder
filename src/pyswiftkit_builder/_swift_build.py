@@ -121,7 +121,7 @@ def _build_ios(project_dir: Path, config: PSKConfig, products: list[_Product], p
     # plat: ios-<version>-<arch>-<environment>
     # e.g.  ios-17.0-arm64-iphoneos  /  ios-17.0-arm64-iphonesimulator
     parts = plat.split("-")
-    version = parts[1] if len(parts) > 1 else "17.0"
+    version = parts[1] if len(parts) > 1 else "13.0"
     arch    = parts[2] if len(parts) > 2 else "arm64"
     env_tag = parts[3] if len(parts) > 3 else "iphoneos"
 
