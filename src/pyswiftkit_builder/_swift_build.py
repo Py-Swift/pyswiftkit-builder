@@ -54,82 +54,59 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
     }
     names = [p.name for p in products]
 
-    # Determine target arch(es). cibuildwheel sets ARCHFLAGS="-arch <arch>"
-    # (or two -arch entries for universal2). Fall back to the sysconfig platform
-    # tag when building outside cibuildwheel.
+    # Determine target arch(es). cibuildwheel sets ARCHFLAGS="-arch <arch>".
     archflags = os.environ.get("ARCHFLAGS", "")
     target_arches = re.findall(r"-arch\s+(\S+)", archflags)
     if not target_arches:
         plat_arch = sysconfig.get_platform().split("-")[-1]
         if plat_arch == "universal2":
-            target_arches = ["arm64", "x86_64"]
+            import platform as _platform
+            # On Intel host the arm64 cross-compile breaks macro plugins (host-only);
+            # fall back to native x86_64 only.
+            target_arches = ["arm64", "x86_64"] if _platform.machine() == "arm64" else ["x86_64"]
         elif plat_arch in ("arm64", "x86_64"):
             target_arches = [plat_arch]
         else:
             target_arches = []
 
-    # Compute rpath: depth = how many dirs deep the .so will sit in site-packages.
-    # "src"             → depth 0 → @loader_path/pyswiftkit
-    # "src/macos_demos" → depth 1 → @loader_path/../pyswiftkit
     rpath = _pyswiftkit_rpath(config.source_dir)
 
-    if len(target_arches) <= 1:
-        # Single arch (or host arch when target_arches is empty).
-        # Build the whole package (no --product filter) so SPM produces all
-        # library dylibs even when its incremental-build cache has stale state.
+    def _swift_build(arch: str | None) -> Path:
+        arch_flags = ["--arch", arch] if arch else []
         build_cmd = [
             "swift", "build",
             "-c", config.build_config,
+            "--enable-experimental-prebuilts",
+            *arch_flags,
+            # Resolve Python symbols from the running interpreter at load time.
+            "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup",
             *config.extra_swift_flags,
         ]
-        if target_arches:
-            build_cmd += ["--arch", target_arches[0]]
-        print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}  arch={target_arches or 'host'}  CPATH={include_dir}")
+        print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}"
+              f"  arch={arch or 'host'}  CPATH={include_dir}")
         subprocess.check_call(build_cmd, cwd=project_dir, env=env)
-
-        # Ask SPM for the real bin path — avoids relying on the .build/release
-        # symlink which may not exist when targeting a different arch on macOS.
-        show_bin_cmd = ["swift", "build", "-c", config.build_config, "--show-bin-path"]
-        if target_arches:
-            show_bin_cmd += ["--arch", target_arches[0]]
-        bin_path_raw = subprocess.check_output(
-            show_bin_cmd, cwd=project_dir, env=env, text=True,
+        bin_path = subprocess.check_output(
+            ["swift", "build", "-c", config.build_config, "--show-bin-path", *arch_flags],
+            cwd=project_dir, env=env, text=True,
         ).strip()
-        build_dir = Path(bin_path_raw)
-        print(f"[pyswiftkit-builder] bin path: {build_dir}")
+        print(f"[pyswiftkit-builder] bin path: {bin_path}")
+        return Path(bin_path)
 
+    if len(target_arches) <= 1:
+        build_dir = _swift_build(target_arches[0] if target_arches else None)
         for product in products:
             src = build_dir / f"lib{product.name}.dylib"
             dst = _install(project_dir, src, product, config.source_dir)
             _add_rpath_macos(dst, rpath)
     else:
-        # universal2: build each slice then lipo together.
-        slice_dirs: list[Path] = []
-        for arch in target_arches:
-            build_cmd = [
-                "swift", "build",
-                "-c", config.build_config,
-                "--arch", arch,
-                *config.extra_swift_flags,
-            ]
-            print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}  arch={arch}  CPATH={include_dir}")
-            subprocess.check_call(build_cmd, cwd=project_dir, env=env)
-
-            bin_path_raw = subprocess.check_output(
-                ["swift", "build", "-c", config.build_config, "--arch", arch, "--show-bin-path"],
-                cwd=project_dir, env=env, text=True,
-            ).strip()
-            slice_dirs.append(Path(bin_path_raw))
-            print(f"[pyswiftkit-builder] bin path ({arch}): {bin_path_raw}")
-
+        # universal2: build each arch slice then lipo together.
+        slice_dirs = [(arch, _swift_build(arch)) for arch in target_arches]
         base = project_dir / config.source_dir if config.source_dir else project_dir
         base.mkdir(parents=True, exist_ok=True)
         for product in products:
-            slices = [d / f"lib{product.name}.dylib" for d in slice_dirs]
+            slices = [d / f"lib{product.name}.dylib" for _, d in slice_dirs]
             dst = base / product.install_as
-            subprocess.check_call(
-                ["lipo", "-create", *[str(s) for s in slices], "-output", str(dst)]
-            )
+            subprocess.check_call(["lipo", "-create", *[str(s) for s in slices], "-output", str(dst)])
             print(f"[pyswiftkit-builder] lipo {[s.name for s in slices]} → {dst.relative_to(project_dir)}")
             _add_rpath_macos(dst, rpath)
 
@@ -263,38 +240,34 @@ def _add_rpath_macos(lib: Path, rpath: str) -> None:
 
 
 def _maybe_run_pyi_plugin(project_dir: Path, config: PSKConfig) -> None:
-    """Run the PyiFileGenerator SPM plugin if the package exposes it.
+    """Generate .pyi stubs using the pyswift2python binary.
 
-    Checks via `swift package plugin --list` so we silently skip packages
-    that don't have PyFileGenerator in their dependency graph — no error, no
-    noise.  Real invocation failures (bad generator output etc.) still raise.
+    Locates the binary via PATH or the PYSWIFT2PYTHON env var, then passes all
+    .swift source files under Sources/ to it.  Silently skips if the binary is
+    not found, so packages that don't need stubs are unaffected.
     """
-    result = subprocess.run(
-        ["swift", "package", "plugin", "--list"],
-        cwd=project_dir,
-        capture_output=True,
-        text=True,
-    )
-    if "PyiFileGenerator" not in result.stdout:
+    binary = os.environ.get("PYSWIFT2PYTHON") or shutil.which("pyswift2python")
+    if not binary:
         return
 
-    # The plugin's default output dir is src/ but we use source_dir if set.
-    out_dir_path = project_dir / config.source_dir if config.source_dir else project_dir / "src"
-    out_dir = str(out_dir_path)
+    sources_dir = project_dir / "Sources"
+    if not sources_dir.is_dir():
+        return
 
-    # Remove stale .pyi files flat — no per-product subdirs in new layout.
+    swift_files = sorted(sources_dir.rglob("*.swift"))
+    if not swift_files:
+        return
+
+    out_dir_path = project_dir / config.source_dir if config.source_dir else project_dir / "src"
+    out_dir_path.mkdir(parents=True, exist_ok=True)
+
+    # Remove stale .pyi files before regenerating.
     for stale in out_dir_path.glob("*.pyi"):
         stale.unlink()
 
-    print(f"[pyswiftkit-builder] running PyiFileGenerator → {out_dir}")
+    print(f"[pyswiftkit-builder] running pyswift2python → {out_dir_path}")
     subprocess.check_call(
-        [
-            "swift", "package", "plugin",
-            "--allow-writing-to-package-directory",
-            "PyiFileGenerator",
-            out_dir,
-        ],
-        cwd=project_dir,
+        [binary, str(out_dir_path)] + [str(f) for f in swift_files],
     )
 
 
