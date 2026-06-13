@@ -33,6 +33,8 @@ def build_swift(project_dir: Path, config: PSKConfig) -> None:
     plat = sysconfig.get_platform()
     if "android" in plat:
         _build_android(project_dir, config, products, plat)
+    elif "ios" in plat:
+        _build_ios(project_dir, config, products, plat)
     else:
         _build_macos(project_dir, config, products)
         # .pyi stubs only make sense for desktop installs (venv autocomplete).
@@ -109,6 +111,53 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
             subprocess.check_call(["lipo", "-create", *[str(s) for s in slices], "-output", str(dst)])
             print(f"[pyswiftkit-builder] lipo {[s.name for s in slices]} → {dst.relative_to(project_dir)}")
             _add_rpath_macos(dst, rpath)
+
+
+# ---------------------------------------------------------------------------
+# iOS
+# ---------------------------------------------------------------------------
+
+def _build_ios(project_dir: Path, config: PSKConfig, products: list[_Product], plat: str) -> None:
+    # plat: ios-<version>-<arch>-<environment>
+    # e.g.  ios-17.0-arm64-iphoneos  /  ios-17.0-arm64-iphonesimulator
+    parts = plat.split("-")
+    version = parts[1] if len(parts) > 1 else "17.0"
+    arch    = parts[2] if len(parts) > 2 else "arm64"
+    env_tag = parts[3] if len(parts) > 3 else "iphoneos"
+
+    triple = f"{arch}-apple-ios{version}" + ("-simulator" if "simulator" in env_tag else "")
+
+    include_dir = os.environ.get("CPATH") or sysconfig.get_path("include")
+    env = {
+        **os.environ,
+        "PIP_MODE": "1",
+        "CPATH": include_dir,
+    }
+    names = [p.name for p in products]
+
+    cmd = [
+        "swift", "build",
+        "-c", config.build_config,
+        "--swift-sdk", triple,
+        "--disable-sandbox",
+        "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup",
+        "-Xcc", f"-isystem{include_dir}",
+        *config.extra_swift_flags,
+    ]
+    print(f"[pyswiftkit-builder] swift build  products={names}  triple={triple}  CPATH={include_dir}")
+    subprocess.check_call(cmd, cwd=project_dir, env=env)
+
+    bin_path_raw = subprocess.check_output(
+        ["swift", "build", "-c", config.build_config, "--swift-sdk", triple, "--show-bin-path"],
+        cwd=project_dir, env=env, text=True,
+    ).strip()
+    build_dir = Path(bin_path_raw)
+    print(f"[pyswiftkit-builder] bin path: {build_dir}")
+
+    for product in products:
+        src = build_dir / f"lib{product.name}.dylib"
+        dst = _install(project_dir, src, product, config.source_dir)
+        _add_rpath_macos(dst, "@rpath/Frameworks/libPySwiftKit.framework")
 
 
 # ---------------------------------------------------------------------------
