@@ -48,6 +48,10 @@ class PSKConfig:
     android_api_min: int = 28
     # Extra flags appended verbatim to `swift build`
     extra_swift_flags: list[str] = field(default_factory=list)
+    # Vendor transitively-linked dylibs/frameworks into <package>/.dylibs
+    bundle_libs: bool = False
+    # Library filenames never vendored — they ship in a sibling wheel
+    bundle_exclude: list[str] = field(default_factory=list)
 
 
 def _detect_platform() -> str:
@@ -94,6 +98,10 @@ def read_config(project_dir: Path) -> PSKConfig:
     )
     extra_flags: list[str] = psk.get("extra-swift-flags", [])
     android_api_min: int   = int(psk.get("android-api-min", 28))
+    bundle_libs: bool      = bool(psk.get("bundle-libs", False))
+    # Adds to the built-in exclusions rather than replacing them — libPySwiftKit
+    # must never be vendored, so it is not up for negotiation here.
+    bundle_exclude: list[str] = psk.get("bundle-exclude", [])
 
     return PSKConfig(
         products=products,
@@ -102,4 +110,6 @@ def read_config(project_dir: Path) -> PSKConfig:
         swift_sdk=swift_sdk,
         extra_swift_flags=extra_flags,
         android_api_min=android_api_min,
+        bundle_libs=bundle_libs,
+        bundle_exclude=bundle_exclude,
     )

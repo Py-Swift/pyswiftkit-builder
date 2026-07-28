@@ -117,6 +117,46 @@ Supported platform keys: `android`, `macos`, `ios`, `windows`, `linux`.
 | `swift-sdk`          | auto-detected (Android only)   | Android SDK bundle name. Env: `SWIFT_SDK` |
 | `android-api-min`    | `28`                           | Minimum Android API level |
 | `extra-swift-flags`  | `[]`                           | Flags appended verbatim to `swift build` |
+| `bundle-libs`        | `false`                        | Vendor transitively-linked dylibs into `<package>/.dylibs` (macOS) |
+| `bundle-exclude`     | `[]`                           | Extra library filenames never vendored — adds to the built-in list |
+
+---
+
+## Bundling dynamic dependencies (`bundle-libs`)
+
+If your Swift package builds its dependencies as **dynamic** libraries, each
+product links them through `@rpath` — which resolves inside the SwiftPM build
+directory, but nowhere in an installed wheel. Set `bundle-libs` to vendor them:
+
+```toml
+[tool.pyswiftkit]
+products = ["greeter"]
+bundle-libs = true
+```
+
+The builder walks the link graph of the built `.so` files, copies every
+reachable dylib and `.framework` into `<package>/.dylibs/`, and adds a
+`@loader_path/.dylibs` rpath to each extension. The copies need no rewriting of
+their own: SwiftPM gives them `@rpath/lib<name>.dylib` install names and an
+`@loader_path` rpath, so sharing a directory is enough for them to find each
+other.
+
+The closure is computed, not configured — there is no list to keep in sync, and
+libraries that are statically linked into another product simply never appear.
+
+**`libPySwiftKit.dylib` is never bundled.** It ships in the `pyswiftkit` wheel
+and is reached through the `@loader_path/../pyswiftkit` rpath the builder
+already adds; a second copy would load two instances of the same Swift runtime
+into one process. Add your own exclusions with `bundle-exclude = [...]`, which
+extends that built-in list rather than replacing it.
+
+Note that anything left unbundled is still expected at import time, so
+cibuildwheel's repair step must be told not to chase it:
+
+```toml
+[tool.cibuildwheel.macos]
+repair-wheel-command = "delocate-wheel --ignore-missing-dependencies -w {dest_dir} {wheel}"
+```
 
 ---
 

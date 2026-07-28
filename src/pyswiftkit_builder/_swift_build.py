@@ -94,15 +94,19 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
         print(f"[pyswiftkit-builder] bin path: {bin_path}")
         return Path(bin_path)
 
+    installed: list[Path] = []
     if len(target_arches) <= 1:
         build_dir = _swift_build(target_arches[0] if target_arches else None)
+        bin_dirs = [build_dir]
         for product in products:
             src = build_dir / f"lib{product.name}.dylib"
             dst = _install(project_dir, src, product, config.source_dir)
             _add_rpath_macos(dst, rpath)
+            installed.append(dst)
     else:
         # universal2: build each arch slice then lipo together.
         slice_dirs = [(arch, _swift_build(arch)) for arch in target_arches]
+        bin_dirs = [d for _, d in slice_dirs]
         base = project_dir / config.source_dir if config.source_dir else project_dir
         base.mkdir(parents=True, exist_ok=True)
         for product in products:
@@ -111,6 +115,17 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
             subprocess.check_call(["lipo", "-create", *[str(s) for s in slices], "-output", str(dst)])
             print(f"[pyswiftkit-builder] lipo {[s.name for s in slices]} → {dst.relative_to(project_dir)}")
             _add_rpath_macos(dst, rpath)
+            installed.append(dst)
+
+    if config.bundle_libs:
+        from ._bundle import DEFAULT_EXCLUDE, bundle
+        package_dir = project_dir / config.source_dir if config.source_dir else project_dir
+        bundle(
+            installed,
+            package_dir,
+            bin_dirs,
+            exclude=frozenset(DEFAULT_EXCLUDE) | frozenset(config.bundle_exclude),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +339,18 @@ def _maybe_run_pyi_plugin(project_dir: Path, config: PSKConfig) -> None:
 # Wheel injection
 # ---------------------------------------------------------------------------
 
+# Mach-O magic numbers: 32/64-bit, both endiannesses, and fat binaries.
+_MACHO_MAGIC = {
+    b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+}
+
+
+def _is_macho(path: Path) -> bool:
+    with open(path, "rb") as fh:
+        return fh.read(4) in _MACHO_MAGIC
+
 def inject_artifacts(wheel_path: Path, config: PSKConfig, project_dir: Path) -> None:
     """Open the already-built wheel and inject .so / .pyi files at the correct paths.
 
@@ -341,8 +368,13 @@ def inject_artifacts(wheel_path: Path, config: PSKConfig, project_dir: Path) -> 
     prefix_parts = sd_parts[1:] if sd_parts and sd_parts[0] in _SRC_ROOTS else sd_parts
     wheel_prefix = "/".join(prefix_parts) + "/" if prefix_parts else ""
 
+    from ._bundle import LIB_SUBDIR
+
     artifacts = sorted(source_dir.glob("*.so")) + sorted(source_dir.glob("*.pyi"))
-    if not artifacts:
+    # Vendored libraries keep their path relative to the package directory so
+    # the @loader_path/.dylibs rpath still resolves once installed.
+    vendored = sorted(p for p in source_dir.glob(f"{LIB_SUBDIR}/**/*") if p.is_file())
+    if not artifacts and not vendored:
         return
 
     tmp = wheel_path.with_suffix(".tmp.whl")
@@ -366,13 +398,23 @@ def inject_artifacts(wheel_path: Path, config: PSKConfig, project_dir: Path) -> 
 
         existing_names = {r.split(",")[0] for r in records}
 
-        # Inject binary artifacts
-        for fpath in artifacts:
-            arc_name = wheel_prefix + fpath.name
+        # Inject binary artifacts, then anything vendored into .dylibs/.
+        # Vendored entries keep their subdirectory; artifacts sit flat.
+        to_inject = [(wheel_prefix + f.name, f) for f in artifacts]
+        to_inject += [
+            (wheel_prefix + str(f.relative_to(source_dir)), f) for f in vendored
+        ]
+
+        for arc_name, fpath in to_inject:
             if arc_name in existing_names:
                 continue  # already present from setuptools package-data pickup
             data = fpath.read_bytes()
-            zout.writestr(arc_name, data)
+            # Mach-O files need the executable bit to survive the round trip;
+            # writestr() alone would store mode 0.
+            info = zipfile.ZipInfo(arc_name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (0o755 if _is_macho(fpath) else 0o644) << 16
+            zout.writestr(info, data)
             digest = base64.urlsafe_b64encode(
                 hashlib.sha256(data).digest()
             ).rstrip(b"=").decode()
