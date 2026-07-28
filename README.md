@@ -150,8 +150,28 @@ already adds; a second copy would load two instances of the same Swift runtime
 into one process. Add your own exclusions with `bundle-exclude = [...]`, which
 extends that built-in list rather than replacing it.
 
-Note that anything left unbundled is still expected at import time, so
-cibuildwheel's repair step must be told not to chase it:
+### Turn cibuildwheel's repair step off
+
+`bundle-libs` does delocate's job, so leave delocate out of it:
+
+```toml
+[tool.cibuildwheel.macos]
+repair-wheel-command = ""
+```
+
+This is not just redundancy. delocate resolves the bundled libraries through the
+`@loader_path/.dylibs` rpath, then rewrites each `@rpath/libFoo.dylib` install
+name to the longer `@loader_path/.dylibs/libFoo.dylib` — and `install_name_tool`
+fails outright, because SwiftPM does not link with `-headerpad_max_install_names`
+and the load commands have no room to grow:
+
+```
+error: changing install names or rpaths can't be redone for: nucleant/app.so
+(for architecture x86_64) because larger updated load commands do not fit
+```
+
+Without `bundle-libs`, the repair step needs the opposite treatment — it has to
+be told not to chase the dependencies that are missing on purpose:
 
 ```toml
 [tool.cibuildwheel.macos]
