@@ -120,10 +120,18 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
     if config.bundle_libs:
         from ._bundle import DEFAULT_EXCLUDE, bundle
         package_dir = project_dir / config.source_dir if config.source_dir else project_dir
+        # Relative search paths are anchored at the project root, so a sibling
+        # checkout can be reached as "../Other/.build/release".
+        search_paths = [
+            Path(p) if Path(p).is_absolute() else project_dir / p
+            for p in config.bundle_search_paths
+        ]
         bundle(
             installed,
             package_dir,
             bin_dirs,
+            libs=config.bundle_libs,
+            search_paths=search_paths,
             exclude=frozenset(DEFAULT_EXCLUDE) | frozenset(config.bundle_exclude),
         )
 

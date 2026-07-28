@@ -48,8 +48,11 @@ class PSKConfig:
     android_api_min: int = 28
     # Extra flags appended verbatim to `swift build`
     extra_swift_flags: list[str] = field(default_factory=list)
-    # Vendor transitively-linked dylibs/frameworks into <package>/.dylibs
-    bundle_libs: bool = False
+    # Vendor dylibs/frameworks into <package>/.dylibs.  True walks the link
+    # graph; a list names exactly what to copy (filenames or globs).
+    bundle_libs: bool | list[str] = False
+    # Extra directories searched for explicitly listed entries
+    bundle_search_paths: list[str] = field(default_factory=list)
     # Library filenames never vendored — they ship in a sibling wheel
     bundle_exclude: list[str] = field(default_factory=list)
 
@@ -98,7 +101,15 @@ def read_config(project_dir: Path) -> PSKConfig:
     )
     extra_flags: list[str] = psk.get("extra-swift-flags", [])
     android_api_min: int   = int(psk.get("android-api-min", 28))
-    bundle_libs: bool      = bool(psk.get("bundle-libs", False))
+    # bundle-libs is either a bool (walk the link graph, or don't bundle at all)
+    # or an explicit list of filenames/globs to copy.
+    bundle_libs_raw = psk.get("bundle-libs", False)
+    bundle_libs: bool | list[str]
+    if isinstance(bundle_libs_raw, list):
+        bundle_libs = [str(entry) for entry in bundle_libs_raw]
+    else:
+        bundle_libs = bool(bundle_libs_raw)
+    bundle_search_paths: list[str] = psk.get("bundle-search-paths", [])
     # Adds to the built-in exclusions rather than replacing them — libPySwiftKit
     # must never be vendored, so it is not up for negotiation here.
     bundle_exclude: list[str] = psk.get("bundle-exclude", [])
@@ -111,5 +122,6 @@ def read_config(project_dir: Path) -> PSKConfig:
         extra_swift_flags=extra_flags,
         android_api_min=android_api_min,
         bundle_libs=bundle_libs,
+        bundle_search_paths=bundle_search_paths,
         bundle_exclude=bundle_exclude,
     )

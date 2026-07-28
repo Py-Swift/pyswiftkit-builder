@@ -134,25 +134,79 @@ def _merge_slice(dest_root: Path, name: str, slice_dir: Path) -> None:
         _lipo_into(target, source)
 
 
+def resolve_explicit(
+    patterns: list[str], search_dirs: list[Path]
+) -> dict[str, Path]:
+    """Locate an explicitly listed set of libraries across the search paths.
+
+    Each entry is a filename or glob — ``libFoo.dylib``, ``Bar.framework``,
+    ``libNucleant*.dylib``.  Directories are searched in order and the first
+    match for a given name wins, so an earlier path can shadow a later one.
+
+    A pattern that matches nothing is an error: the point of listing libraries
+    by hand is that the build fails loudly instead of shipping a wheel that is
+    quietly missing one.
+    """
+    found: dict[str, Path] = {}
+    missing: list[str] = []
+
+    for pattern in patterns:
+        hits = [hit for directory in search_dirs for hit in sorted(directory.glob(pattern))]
+        if not hits:
+            missing.append(pattern)
+            continue
+        for hit in hits:
+            found.setdefault(hit.name, hit)
+
+    if missing:
+        searched = "\n  ".join(str(d) for d in search_dirs)
+        raise FileNotFoundError(
+            "[tool.pyswiftkit] bundle-libs lists entries that matched nothing:\n  "
+            + "\n  ".join(missing)
+            + "\n\nSearched:\n  "
+            + searched
+            + "\n\nAdd the containing directory to bundle-search-paths, or drop the entry."
+        )
+    return found
+
+
 def bundle(
     installed: list[Path],
     package_dir: Path,
     slice_dirs: list[Path],
+    libs: bool | list[str] = True,
+    search_paths: list[Path] | None = None,
     exclude: frozenset[str] = frozenset(DEFAULT_EXCLUDE),
 ) -> list[Path]:
-    """Copy every transitively-linked library next to the installed extensions.
+    """Copy dependencies next to the installed extensions.
+
+    ``libs`` is either ``True`` — walk the link graph and take whatever it
+    reaches — or an explicit list of filenames/globs to copy verbatim.  The
+    explicit form is the one to use when a library is loaded at runtime, lives
+    outside the build directory, or otherwise cannot be seen in a load command.
 
     ``slice_dirs`` holds one SwiftPM bin directory per architecture; the first
-    is the copy source and any others are lipo'd in.  Returns the copied
-    top-level paths inside ``.dylibs/``.
+    is the copy source and any others are lipo'd in.  ``search_paths`` are
+    additional directories consulted for explicitly listed entries.  Returns
+    the copied top-level paths inside ``.dylibs/``.
     """
-    if not installed or not slice_dirs:
+    if not installed or not slice_dirs or not libs:
         return []
 
     primary = slice_dirs[0]
-    to_copy, unresolved = collect(installed, primary, exclude)
-    for dep in unresolved:
-        print(f"[pyswiftkit-builder] warning: cannot bundle {dep} — not found in {primary}")
+    search_dirs = [primary, *(search_paths or [])]
+
+    if libs is True:
+        to_copy, unresolved = collect(installed, primary, exclude)
+        for dep in unresolved:
+            print(
+                f"[pyswiftkit-builder] warning: cannot bundle {dep} — not found in {primary}."
+                "  List it in bundle-libs with bundle-search-paths if it is needed."
+            )
+    else:
+        to_copy = resolve_explicit(list(libs), search_dirs)
+        to_copy = {n: p for n, p in to_copy.items() if n not in exclude}
+
     if not to_copy:
         return []
 
