@@ -117,7 +117,8 @@ Supported platform keys: `android`, `macos`, `ios`, `windows`, `linux`.
 | `swift-sdk`          | auto-detected (Android only)   | Android SDK bundle name. Env: `SWIFT_SDK` |
 | `android-api-min`    | `28`                           | Minimum Android API level |
 | `extra-swift-flags`  | `[]`                           | Flags appended verbatim to `swift build` |
-| `bundle-libs`        | `false`                        | Vendor transitively-linked dylibs into `<package>/.dylibs` (macOS) |
+| `bundle-libs`        | `false`                        | `true` to vendor the computed closure, or a list of filenames/globs. macOS & iOS only |
+| `bundle-search-paths`| `[]`                           | Extra directories searched for explicitly listed entries |
 | `bundle-exclude`     | `[]`                           | Extra library filenames never vendored — adds to the built-in list |
 
 ---
@@ -141,8 +142,38 @@ their own: SwiftPM gives them `@rpath/lib<name>.dylib` install names and an
 `@loader_path` rpath, so sharing a directory is enough for them to find each
 other.
 
-The closure is computed, not configured — there is no list to keep in sync, and
-libraries that are statically linked into another product simply never appear.
+### Listing libraries explicitly
+
+`bundle-libs` also takes a list, which is the form to use when a library is
+opened at runtime with `dlopen`, lives outside the SwiftPM build directory, or
+otherwise never appears in a load command — none of which graph-walking can see:
+
+```toml
+[tool.pyswiftkit.macos]
+bundle-libs = [
+    "libNucleant*.dylib",        # globs are fine
+    "MoltenVK.framework",
+    "ThorVG.framework",
+]
+bundle-search-paths = ["../NucleantVulkan/.build/release"]
+```
+
+Entries are filenames or globs. `bundle-search-paths` adds directories to look
+in beyond the SwiftPM bin dir, relative to the project root; earlier paths
+shadow later ones. An entry matching nothing **fails the build** — the reason to
+list libraries by hand is to find out at build time rather than ship a wheel
+that is quietly missing one.
+
+Put the list in a **platform table**, not at the top level: filenames are
+platform-specific, and `bundle-libs` is macOS/iOS only. The vendoring reads load
+commands with `otool` and rewrites rpaths with `install_name_tool`; ELF targets
+would need `patchelf` and `$ORIGIN`, and Windows has no rpath concept at all.
+Setting it for Android, Linux or Windows raises rather than silently producing a
+wheel with nothing bundled.
+
+When `bundle-libs = true`, the closure is computed rather than configured —
+nothing to keep in sync, and libraries statically linked into another product
+never appear. The list form wins where the two disagree.
 
 **`libPySwiftKit.dylib` is never bundled.** It ships in the `pyswiftkit` wheel
 and is reached through the `@loader_path/../pyswiftkit` rpath the builder

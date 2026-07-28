@@ -13,6 +13,27 @@ from ._android import patch_sdk_toolset
 from ._config import PSKConfig
 
 
+def _reject_bundling(config: PSKConfig, platform: str) -> None:
+    """Fail loudly rather than silently ignoring bundle-libs off Mach-O.
+
+    The vendoring in `_bundle` is Mach-O only: it reads load commands with
+    `otool` and rewrites rpaths with `install_name_tool`.  ELF targets would
+    need `patchelf` and `$ORIGIN`, and Windows has no rpath concept at all —
+    DLLs resolve from the loading module's directory or an explicit
+    `os.add_dll_directory` call.  None of that is implemented yet, and quietly
+    producing a wheel with nothing bundled is the worst possible outcome.
+    """
+    if not config.bundle_libs:
+        return
+    raise NotImplementedError(
+        f"[tool.pyswiftkit] bundle-libs is set but bundling is not implemented "
+        f"for {platform} — it is macOS/iOS only (Mach-O, install_name_tool).\n"
+        f"Scope it to the platforms that support it:\n\n"
+        f"    [tool.pyswiftkit.macos]\n"
+        f"    bundle-libs = [...]\n"
+    )
+
+
 @dataclasses.dataclass
 class _Product:
     """Resolved per-product paths derived from a lowercase product name."""
@@ -32,10 +53,13 @@ def build_swift(project_dir: Path, config: PSKConfig) -> None:
     products = [_Product(n) for n in config.products]
     plat = sysconfig.get_platform()
     if "android" in plat:
+        _reject_bundling(config, "android")
         _build_android(project_dir, config, products, plat)
     elif "ios" in plat:
         _build_ios(project_dir, config, products, plat)
     else:
+        if not (plat.startswith("macos") or plat.startswith("darwin")):
+            _reject_bundling(config, plat)
         _build_macos(project_dir, config, products)
         # .pyi stubs only make sense for desktop installs (venv autocomplete).
         # Skip when DISABLE_PYI is set (any non-empty value) or on non-mac targets.
@@ -177,10 +201,31 @@ def _build_ios(project_dir: Path, config: PSKConfig, products: list[_Product], p
     build_dir = Path(bin_path_raw)
     print(f"[pyswiftkit-builder] bin path: {build_dir}")
 
+    installed: list[Path] = []
     for product in products:
         src = build_dir / f"lib{product.name}.dylib"
         dst = _install(project_dir, src, product, config.source_dir)
         _add_rpath_macos(dst, "@rpath/Frameworks/libPySwiftKit.framework")
+        installed.append(dst)
+
+    # Same Mach-O mechanics as macOS — otool/install_name_tool/@loader_path all
+    # apply.  Note iOS additionally requires every Mach-O in the app bundle to
+    # be signed, which is the host app's build step, not this one.
+    if config.bundle_libs:
+        from ._bundle import DEFAULT_EXCLUDE, bundle
+        package_dir = project_dir / config.source_dir if config.source_dir else project_dir
+        search_paths = [
+            Path(p) if Path(p).is_absolute() else project_dir / p
+            for p in config.bundle_search_paths
+        ]
+        bundle(
+            installed,
+            package_dir,
+            [build_dir],
+            libs=config.bundle_libs,
+            search_paths=search_paths,
+            exclude=frozenset(DEFAULT_EXCLUDE) | frozenset(config.bundle_exclude),
+        )
 
 
 # ---------------------------------------------------------------------------
