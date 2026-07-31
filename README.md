@@ -117,7 +117,7 @@ Supported platform keys: `android`, `macos`, `ios`, `windows`, `linux`.
 | `swift-sdk`          | auto-detected (Android only)   | Android SDK bundle name. Env: `SWIFT_SDK` |
 | `android-api-min`    | `28`                           | Minimum Android API level |
 | `extra-swift-flags`  | `[]`                           | Flags appended verbatim to `swift build` |
-| `bundle-libs`        | `false`                        | `true` to vendor the computed closure, or a list of filenames/globs. macOS & iOS only |
+| `bundle-libs`        | `false`                        | `true` to vendor the computed closure, or a list of filenames/globs. macOS, iOS & Linux |
 | `bundle-search-paths`| `[]`                           | Extra directories searched for explicitly listed entries |
 | `bundle-exclude`     | `[]`                           | Extra library filenames never vendored — adds to the built-in list |
 
@@ -136,11 +136,18 @@ bundle-libs = true
 ```
 
 The builder walks the link graph of the built `.so` files, copies every
-reachable dylib and `.framework` into `<package>/.dylibs/`, and adds a
-`@loader_path/.dylibs` rpath to each extension. The copies need no rewriting of
-their own: SwiftPM gives them `@rpath/lib<name>.dylib` install names and an
-`@loader_path` rpath, so sharing a directory is enough for them to find each
-other.
+reachable library into a vendor subdirectory next to them, and adds a
+loader-relative rpath to each extension:
+
+| Format | Vendor dir | rpath added | Tooling |
+|---|---|---|---|
+| Mach-O (macOS, iOS) | `<package>/.dylibs/` | `@loader_path/.dylibs` | `otool`, `install_name_tool` |
+| ELF (Linux) | `<package>/.libs/` | `$ORIGIN/.libs` | `patchelf` |
+
+The copies need no rewriting of their own: SwiftPM gives them
+`@rpath/lib<name>.dylib` install names / an `$ORIGIN` RUNPATH, so sharing a
+directory is enough for them to find each other. On Mach-O the closure also
+picks up `.framework` bundles; ELF has no equivalent.
 
 ### Listing libraries explicitly
 
@@ -164,12 +171,24 @@ shadow later ones. An entry matching nothing **fails the build** — the reason 
 list libraries by hand is to find out at build time rather than ship a wheel
 that is quietly missing one.
 
-Put the list in a **platform table**, not at the top level: filenames are
-platform-specific, and `bundle-libs` is macOS/iOS only. The vendoring reads load
-commands with `otool` and rewrites rpaths with `install_name_tool`; ELF targets
-would need `patchelf` and `$ORIGIN`, and Windows has no rpath concept at all.
-Setting it for Android, Linux or Windows raises rather than silently producing a
-wheel with nothing bundled.
+Put the list in a **platform table**, not at the top level — filenames are
+platform-specific (`.dylib` vs `.so`, and frameworks exist only on Apple):
+
+```toml
+[tool.pyswiftkit.linux]
+bundle-libs = ["libNucleant*.so"]
+bundle-search-paths = ["../NucleantVulkan/.build/release"]
+```
+
+Windows is the remaining gap: it has no rpath concept at all, so setting
+`bundle-libs` there raises rather than silently producing a wheel with nothing
+bundled. Android raises too, for a different reason — its libraries load from
+`jniLibs`, placed by the app build, so there is nothing for the wheel to carry.
+
+On Linux, `bundle-libs` matters for `pip install .` and `uv run` against a path
+dependency, where no repair step ever runs. Under cibuildwheel `auditwheel`
+already does this job (it follows the toolchain entry SwiftPM leaves in
+RUNPATH), so the two overlap — see *cibuildwheel* below.
 
 When `bundle-libs = true`, the closure is computed rather than configured —
 nothing to keep in sync, and libraries statically linked into another product
@@ -208,6 +227,51 @@ be told not to chase the dependencies that are missing on purpose:
 [tool.cibuildwheel.macos]
 repair-wheel-command = "delocate-wheel --ignore-missing-dependencies -w {dest_dir} {wheel}"
 ```
+
+### Linux: pick `bundle-libs` **or** auditwheel, not both
+
+Linux has no equivalent of the load-command problem above, so `auditwheel` works
+fine and is the better default under cibuildwheel — it also rewrites the ELF
+`e_ident` / glibc tags needed for a valid `manylinux` wheel, which `bundle-libs`
+does not. It does need telling what *not* to graft in:
+
+```toml
+[tool.cibuildwheel.linux]
+repair-wheel-command = """
+auditwheel repair --exclude libPySwiftKit.so \
+                  --exclude 'libvulkan.so.*' \
+                  --exclude 'libwayland-client.so.*' \
+                  --exclude 'libfontconfig.so.*' \
+                  -w {dest_dir} {wheel}
+"""
+```
+
+`--exclude libPySwiftKit.so` is not optional. auditwheel knows nothing about the
+sibling-wheel convention, so without it the repair aborts outright:
+
+```
+ValueError: Cannot repair wheel, because required library
+"libPySwiftKit.so" could not be located
+```
+
+and if it *could* find it, it would vendor a second copy — the duplicate Swift
+runtime this whole section exists to avoid. The rest are libraries that must
+come from the host rather than the wheel: the Vulkan loader resolves the host's
+ICD files, `libwayland-client` has to match the running compositor, and
+fontconfig owns the system font cache. Everything genuinely ours — the Swift
+runtime, `libwgpu_native`, `libthorvg`, `libshaderc`, `libspirv-cross` — is
+still vendored.
+
+Running both double-vendors. `bundle-libs` copies the Swift runtime into
+`<package>/.libs/` and adds `$ORIGIN/.libs`; auditwheel then resolves through
+that rpath, copies the same libraries *again* into `<package>.libs/` under
+hash-mangled names, and points the extension at those. Two copies of
+`libswiftCore.so` in one process means two Swift runtimes — the exact failure
+mode the exclusion of `libPySwiftKit` above exists to prevent. So on Linux:
+
+* **cibuildwheel** — leave `bundle-libs` unset, let auditwheel do it.
+* **`pip install .` / `uv run` on a path dependency** — no repair step runs, so
+  `bundle-libs` is what makes the build tree's Swift runtime reachable.
 
 ---
 

@@ -1,36 +1,69 @@
 """pyswiftkit_builder._bundle — vendor transitively-linked libraries into the wheel.
 
 When a Swift package builds its dependencies as dynamic libraries, each product
-links them through `@rpath`.  That resolves against the SwiftPM build directory
+links them through `@rpath` (Mach-O) or a bare `DT_NEEDED` soname resolved via
+`RUNPATH` (ELF).  Either way that resolves against the SwiftPM build directory
 at build time, but nothing in an installed wheel sits there — so the extension
 fails to import on the user's machine.
 
 This module walks the link graph of the installed `.so` files, copies every
-reachable library into `<package>/.dylibs/`, and adds a matching
-`@loader_path/.dylibs` rpath to each `.so`.  The copied libraries need no
-rewriting of their own: SwiftPM gives them `@rpath/lib<name>.dylib` install
-names and an `@loader_path` rpath, so once they share a directory they resolve
-each other.
+reachable library next to them, and adds a loader-relative rpath so they are
+found once installed:
 
-Libraries that ship in a *sibling* wheel are excluded — libPySwiftKit.dylib
-above all, which `_swift_build` already wires up through the
-`@loader_path/../pyswiftkit` rpath.  Vendoring a second copy would load two
-instances of the same Swift runtime into one process.
+    Mach-O   <package>/.dylibs/   @loader_path/.dylibs   install_name_tool
+    ELF      <package>/.libs/     $ORIGIN/.libs          patchelf
+
+(The two subdirectory names are the conventions delocate and auditwheel use on
+their respective platforms.)  The copied libraries need no rewriting of their
+own: SwiftPM gives them `@rpath/lib<name>.dylib` install names / an `$ORIGIN`
+RUNPATH, so once they share a directory they resolve each other.
+
+Libraries that ship in a *sibling* wheel are excluded — libPySwiftKit above
+all, which `_swift_build` already wires up through the `../pyswiftkit` rpath.
+Vendoring a second copy would load two instances of the same Swift runtime into
+one process.
 """
 from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
-# Subdirectory the vendored libraries land in — same convention delocate uses.
-LIB_SUBDIR = ".dylibs"
+# Mach-O on Apple, ELF everywhere else this backend runs (Linux, Android).
+_MACHO = sys.platform == "darwin"
 
-# Linked from the OS, never bundled.
+# Subdirectory the vendored libraries land in — delocate's name on Mach-O,
+# auditwheel's on ELF.
+LIB_SUBDIR = ".dylibs" if _MACHO else ".libs"
+
+# Linked from the OS, never bundled.  Mach-O install names carry a full path,
+# so a prefix match is enough.
 _SYSTEM_PREFIXES = ("/usr/lib/", "/System/")
 
-# Provided by the pyswiftkit wheel, reached via @loader_path/../pyswiftkit.
-DEFAULT_EXCLUDE = ("libPySwiftKit.dylib",)
+# The ELF equivalent.  A DT_NEEDED entry is a bare soname with no path to match
+# a prefix against, so the core C library and compiler runtime are listed by
+# name instead.  Bundling any of these is actively harmful — a wheel must use
+# the host's libc — and without this they would be reported as unresolved and
+# draw a warning suggesting exactly that.  Anything outside this set that fails
+# to resolve is still reported, which is what surfaces a genuinely missing
+# dependency (e.g. the Swift runtime, which lives in the toolchain directory
+# and has to be reached through bundle-search-paths).
+_ELF_SYSTEM_SONAMES = frozenset({
+    "libc", "libm", "libdl", "libpthread", "librt", "libutil",
+    "libresolv", "libnsl", "libcrypt", "libstdc++", "libgcc_s",
+})
+
+
+def _is_elf_system_lib(soname: str) -> bool:
+    """True for a soname the OS must always provide, e.g. 'libc.so.6'."""
+    if soname.startswith("ld-linux") or soname.startswith("ld64.so"):
+        return True
+    return soname.split(".so")[0] in _ELF_SYSTEM_SONAMES
+
+# Provided by the pyswiftkit wheel, reached via the ../pyswiftkit rpath.  Both
+# spellings are listed so the constant is platform-independent.
+DEFAULT_EXCLUDE = ("libPySwiftKit.dylib", "libPySwiftKit.so")
 
 
 def _install_name(binary: Path) -> str | None:
@@ -40,12 +73,21 @@ def _install_name(binary: Path) -> str | None:
 
 
 def _dependencies(binary: Path) -> list[str]:
-    """Paths this binary links against, excluding its own install name.
+    """The libraries this binary links against.
 
-    `otool -L` prints the file path first, then LC_ID_DYLIB (for a dylib),
-    then the LC_LOAD_DYLIB entries — so the install name has to be filtered
-    out by value rather than by position.
+    Mach-O: `otool -L` prints the file path first, then LC_ID_DYLIB (for a
+    dylib), then the LC_LOAD_DYLIB entries — so the install name has to be
+    filtered out by value rather than by position.
+
+    ELF: `patchelf --print-needed` lists the DT_NEEDED sonames one per line and
+    never includes the binary itself, so no such filtering is needed.
     """
+    if not _MACHO:
+        out = subprocess.check_output(
+            ["patchelf", "--print-needed", str(binary)], text=True
+        )
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
     lines = subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]
     own = _install_name(binary)
     deps = []
@@ -58,6 +100,8 @@ def _dependencies(binary: Path) -> list[str]:
 
 def _framework_name(dep: str) -> str | None:
     """'@rpath/MoltenVK.framework/MoltenVK' → 'MoltenVK.framework'."""
+    if not _MACHO:
+        return None  # ELF has no framework bundles.
     for part in Path(dep).parts:
         if part.endswith(".framework"):
             return part
@@ -65,7 +109,17 @@ def _framework_name(dep: str) -> str | None:
 
 
 def _resolve(dep: str, search_dir: Path) -> Path | None:
-    """Locate an @rpath dependency inside the SwiftPM build directory."""
+    """Locate a dependency inside the SwiftPM build directory.
+
+    ELF DT_NEEDED entries are bare sonames carrying no path, so "did this come
+    out of our own build?" is answered by whether the build directory contains
+    a file by that name.  That doubles as the system-library filter: libc.so.6
+    and the Swift runtime live elsewhere and simply do not resolve here, which
+    is why ELF needs no `_SYSTEM_PREFIXES` equivalent.
+    """
+    if not _MACHO:
+        candidate = search_dir / dep
+        return candidate if candidate.exists() else None
     if not dep.startswith("@rpath/"):
         return None
     candidate = search_dir / dep[len("@rpath/"):]
@@ -75,11 +129,11 @@ def _resolve(dep: str, search_dir: Path) -> Path | None:
 def collect(
     roots: list[Path], search_dir: Path, exclude: frozenset[str]
 ) -> tuple[dict[str, Path], list[str]]:
-    """Transitive closure of the roots' @rpath dependencies.
+    """Transitive closure of the roots' bundleable dependencies.
 
     Returns ``(to_copy, unresolved)`` where ``to_copy`` maps the name that will
-    appear in ``.dylibs/`` to its source path — a plain file for a dylib, a
-    directory for a framework.
+    appear in the vendor subdirectory to its source path — a plain file for a
+    library, a directory for a Mach-O framework.
     """
     queue = list(roots)
     visited: set[str] = set()
@@ -91,7 +145,10 @@ def collect(
             if dep in visited:
                 continue
             visited.add(dep)
-            if dep.startswith(_SYSTEM_PREFIXES):
+            if _MACHO:
+                if dep.startswith(_SYSTEM_PREFIXES):
+                    continue
+            elif _is_elf_system_lib(dep):
                 continue
 
             framework = _framework_name(dep)
@@ -226,18 +283,35 @@ def bundle(
         print(f"[pyswiftkit-builder] bundled {name} → {LIB_SUBDIR}/")
 
     # The extensions look one level down for what we just vendored.  The
-    # libraries themselves already carry @loader_path, so co-locating them is
-    # enough for them to find each other.
+    # libraries themselves already carry @loader_path / $ORIGIN, so co-locating
+    # them is enough for them to find each other.
+    origin = "@loader_path" if _MACHO else "$ORIGIN"
     for extension in installed:
-        _add_rpath(extension, f"@loader_path/{LIB_SUBDIR}")
+        _add_rpath(extension, f"{origin}/{LIB_SUBDIR}")
 
     return copied
 
 
 def _add_rpath(lib: Path, rpath: str) -> None:
-    subprocess.check_call(
-        ["install_name_tool", "-add_rpath", rpath, str(lib)],
-        # suppress "already exists" warning on incremental rebuilds
-        stderr=subprocess.DEVNULL,
-    )
+    if _MACHO:
+        subprocess.check_call(
+            ["install_name_tool", "-add_rpath", rpath, str(lib)],
+            # suppress "already exists" warning on incremental rebuilds
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        # patchelf has no "add one entry" mode that is safe to repeat, so read
+        # the current RUNPATH and rewrite it with the new entry appended. The
+        # existing entries matter: SwiftPM puts the toolchain's Swift runtime
+        # directory there, and dropping it would break the build-tree layout
+        # that `uv run` against a path dependency relies on.
+        current = subprocess.check_output(
+            ["patchelf", "--print-rpath", str(lib)], text=True
+        ).strip()
+        entries = [e for e in current.split(":") if e]
+        if rpath not in entries:
+            entries.append(rpath)
+        subprocess.check_call(
+            ["patchelf", "--set-rpath", ":".join(entries), str(lib)]
+        )
     print(f"[pyswiftkit-builder] rpath {rpath} → {lib.name}")
