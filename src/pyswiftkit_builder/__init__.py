@@ -27,8 +27,9 @@ Consumer pyproject.toml example
     # Per-platform overrides — same merge strategy as cibuildwheel.
     # Any key from the top-level section can be overridden here.
     [tool.pyswiftkit.android]
-    # swift-sdk is AUTO-DETECTED from the newest *_android.artifactbundle in
-    # ~/Library/org.swift.swiftpm/swift-sdks/ — only set this to pin a version:
+    # swift-sdk is AUTO-DETECTED as the newest *_android.artifactbundle in
+    # SwiftPM's swift-sdks directory (see _paths.swift_sdks_dir; override with
+    # SWIFT_SDKS_PATH) — only set this to pin a version:
     # swift-sdk = "swift-6.3-DEVELOPMENT-SNAPSHOT-2026-03-05-a_android"
     extra-swift-flags = ["-Xswiftc", "-Onone"]
 

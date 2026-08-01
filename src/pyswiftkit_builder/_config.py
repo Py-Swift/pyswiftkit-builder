@@ -7,11 +7,11 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._paths import swift_sdks_dir
+
 # Platform keys that may appear as sub-tables inside [tool.pyswiftkit].
 # Any key not in this set is treated as a scalar config value.
 _PLATFORM_KEYS = {"android", "macos", "ios", "windows", "linux"}
-
-_SWIFT_SDKS_DIR = Path.home() / "Library" / "org.swift.swiftpm" / "swift-sdks"
 
 
 def _detect_android_sdk() -> str:
@@ -20,10 +20,17 @@ def _detect_android_sdk() -> str:
     Bundles are date-stamped (e.g. swift-6.3-DEVELOPMENT-SNAPSHOT-2026-03-05-a_android),
     so lexicographic sort gives newest-last.  Raises if none are found.
     """
-    bundles = sorted(_SWIFT_SDKS_DIR.glob("*_android.artifactbundle"))
+    sdks_dir = swift_sdks_dir()
+    if sdks_dir is None:
+        raise FileNotFoundError(
+            "No SwiftPM swift-sdks directory found on this machine.\n"
+            "Install an Android Swift SDK with: swift sdk install <bundle-url>\n"
+            "Or point SWIFT_SDKS_PATH at the directory holding the bundles."
+        )
+    bundles = sorted(sdks_dir.glob("*_android.artifactbundle"))
     if not bundles:
         raise FileNotFoundError(
-            f"No Android Swift SDK bundles found in {_SWIFT_SDKS_DIR}.\n"
+            f"No Android Swift SDK bundles found in {sdks_dir}.\n"
             "Install one with: swift sdk install <bundle-url>\n"
             "Or set swift-sdk explicitly in [tool.pyswiftkit.android]."
         )

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ._android import patch_sdk_toolset
 from ._config import PSKConfig
+from ._paths import android_sdk_dir, swift_sdks_dir, swift_toolchains_dirs
 
 
 def _reject_bundling(config: PSKConfig, platform: str) -> None:
@@ -19,9 +20,13 @@ def _reject_bundling(config: PSKConfig, platform: str) -> None:
     `_bundle` handles Mach-O (otool / install_name_tool) and ELF (patchelf /
     $ORIGIN).  Windows is the remaining gap: it has no rpath concept at all —
     DLLs resolve from the loading module's directory or an explicit
-    `os.add_dll_directory` call — so nothing here would apply.  Android is
-    excluded for a different reason: its libraries are loaded from jniLibs by
-    the app, not from inside the wheel, so there is no bundling step to do.
+    `os.add_dll_directory` call — so nothing here would apply.
+
+    Android is *not* rejected: its shared libraries do travel inside the wheel,
+    staged at the wheel root as `.libs/<abi>/` by _stage_android_libs() and
+    moved into jniLibs by ksproject. It just does not use `_bundle`, because
+    there is no rpath to rewrite.
+
     Quietly producing a wheel with nothing bundled is the worst outcome, so
     say so instead.
     """
@@ -55,7 +60,6 @@ def build_swift(project_dir: Path, config: PSKConfig) -> None:
     products = [_Product(n) for n in config.products]
     plat = sysconfig.get_platform()
     if "android" in plat:
-        _reject_bundling(config, "android")
         _build_android(project_dir, config, products, plat)
     elif "ios" in plat:
         _build_ios(project_dir, config, products, plat)
@@ -333,32 +337,66 @@ def _build_ios(project_dir: Path, config: PSKConfig, products: list[_Product], p
 # Android cross-compilation
 # ---------------------------------------------------------------------------
 
+# Android ABI names (as they appear in wheel/platform tags, underscored) ->
+# the LLVM arch Swift target triples use.
+_ABI_TO_ARCH = {
+    "arm64_v8a": "aarch64",
+    "arm64-v8a": "aarch64",
+    "armeabi_v7a": "armv7",
+    "armeabi-v7a": "armv7",
+    "x86_64": "x86_64",
+}
+
+# Swift/LLVM arch names -> the ABI directory names Android (and Gradle) use.
+_ANDROID_ABIS = {
+    "aarch64": "arm64-v8a",
+    "x86_64": "x86_64",
+    "armv7": "armeabi-v7a",
+    "arm": "armeabi-v7a",
+}
+
+
 def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product], plat: str) -> None:
     parts = plat.split("-")
-    arch = parts[-1]                                         # x86_64 | aarch64 | ...
+    # The platform tag's last segment is Android's *ABI* name, not the LLVM
+    # arch: cibuildwheel produces android-28-arm64_v8a, which would otherwise
+    # yield the nonexistent triple arm64_v8a-unknown-linux-android28. x86_64 is
+    # spelled the same either way, which is why this only ever showed up on ARM.
+    arch = _ABI_TO_ARCH.get(parts[-1], parts[-1])
     api  = int(parts[1]) if len(parts) >= 3 else 24
     api  = max(api, config.android_api_min)
 
     triple    = os.environ.get("SWIFT_TRIPLE", f"{arch}-unknown-linux-android{api}")
     swift_sdk = config.swift_sdk
 
-    # Auto-detect the matching xctoolchain so we use the right swift version
+    # Auto-detect the toolchain matching the SDK, so the compiler version and
+    # the SDK's resources agree. Layouts differ per installer: Xcode/swift.org
+    # .pkg give <name>.xctoolchain, swiftly gives a plain <name>/ directory.
     toolchain_bin = os.environ.get("SWIFT_SDK_TOOLCHAIN_BIN", "")
     if not toolchain_bin:
         sdk_base = swift_sdk.replace("_android", "")
-        tc_search = Path.home() / "Library/Developer/Toolchains"
-        for tc in sorted(tc_search.glob("*.xctoolchain")):
-            if sdk_base in tc.name:
+        for tc_search in swift_toolchains_dirs():
+            for tc in sorted(tc_search.iterdir()):
+                if not tc.is_dir() or sdk_base not in tc.name:
+                    continue
                 candidate = tc / "usr" / "bin"
                 if (candidate / "swift").exists():
                     toolchain_bin = str(candidate)
                     break
+            if toolchain_bin:
+                break
 
     base_path = os.environ.get("PATH", "")
-    path = f"{toolchain_bin}:{base_path}" if toolchain_bin else base_path
+    path = f"{toolchain_bin}{os.pathsep}{base_path}" if toolchain_bin else base_path
 
     # Patch the SDK bundle so the correct -resource-dir is used for this arch
-    swift_sdks_base = Path.home() / "Library/org.swift.swiftpm/swift-sdks"
+    swift_sdks_base = swift_sdks_dir()
+    if swift_sdks_base is None:
+        raise FileNotFoundError(
+            "No SwiftPM swift-sdks directory found on this machine.\n"
+            "Install an Android Swift SDK with: swift sdk install <bundle-url>\n"
+            "Or point SWIFT_SDKS_PATH at the directory holding the bundles."
+        )
     swift_bundle    = swift_sdks_base / f"{swift_sdk}.artifactbundle" / "swift-android"
     resource_dir    = swift_bundle / "swift-resources" / "usr" / "lib" / f"swift-{arch}"
     if resource_dir.exists():
@@ -378,9 +416,22 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         "LDFLAGS":  "",
         "CC":       "",
         "CXX":      "",
-        "SWIFT_ANDROID_HOME": os.environ.get(
-            "ANDROID_HOME", str(Path.home() / "Library/Android/sdk")
-        ),
+        # Every Package.swift in this stack tests SWIFT_ANDROID_HOME for
+        # *presence* only ("are we cross-compiling to Android?") and never
+        # reads a path out of it — so it must always be set here, or those
+        # packages silently configure themselves for the host instead. The
+        # Swift SDK bundle carries its own ndk-sysroot, so a real Android SDK
+        # is genuinely optional for `swift build`; it's the fallback, not the
+        # flag.
+        "SWIFT_ANDROID_HOME": str(android_sdk_dir() or swift_bundle),
+        # Android builds one architecture per invocation, and vendored
+        # artifacts are laid out per ABI (Dependencies/android/<abi>/lib in
+        # NucleantVulkan/Skia/ThorVG). Those Package.swift files can only see
+        # the environment, so the ABI has to be handed to them explicitly —
+        # without this they fall back to a default and every arch would link
+        # arm64-v8a's binaries.
+        "SWIFT_ANDROID_ABI": _ANDROID_ABIS.get(arch, arch),
+        "SWIFT_TRIPLE": triple,
     }
 
     names = [p.name for p in products]
@@ -414,6 +465,68 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         _install(project_dir, src, product, config.source_dir)
     # No rpath manipulation needed on Android — the runtime linker resolves
     # libPySwiftKit.so from jniLibs, which is already in the search path.
+
+    _stage_android_libs(project_dir, config, abi=_ANDROID_ABIS.get(arch, arch),
+                        build_dir=build_dir)
+
+
+def _stage_android_libs(project_dir: Path, config: PSKConfig, abi: str,
+                        build_dir: Path) -> None:
+    """Stage shared libraries into a wheel-root ``.libs/<abi>/``.
+
+    Android wheels carrying shared libs (wgpu-native, thorvg, ...) put them at
+    the *wheel root*, not beside the extension: every such wheel contributes to
+    one merged ``site-packages/.libs/<abi>/``, which ksproject then moves into
+    jniLibs. Same convention thorvg-cython's tools/add_android_libs.py already
+    writes, and the layout the Gradle copySitePackagesNativeLibs task reads.
+
+    Sources come from ``bundle-search-paths``; ``{abi}`` in an entry is
+    substituted, since vendored deps are laid out per ABI (e.g.
+    NucleantVulkan/Dependencies/android/<abi>/lib).
+    """
+    if not config.bundle_libs:
+        return
+    patterns = (
+        config.bundle_libs if isinstance(config.bundle_libs, list)
+        else []
+    )
+    if not patterns:
+        # True means "walk the link graph", which needs ELF introspection this
+        # path does not do — be explicit rather than silently ship nothing.
+        sys.exit(
+            "[pyswiftkit-builder] android bundle-libs must be an explicit list "
+            "of filenames/globs (walking the link graph is not supported here)."
+        )
+
+    search: list[Path] = [build_dir]
+    for entry in config.bundle_search_paths:
+        resolved = entry.replace("{abi}", abi)
+        path = Path(resolved)
+        if not path.is_absolute():
+            path = (project_dir / path).resolve()
+        search.append(path)
+
+    # Wipe the whole tree, not just this ABI's directory: one wheel is one
+    # ABI, and .libs persists between builds in the source checkout — without
+    # this, an arm64 wheel ends up carrying the x86_64 staging from the
+    # previous run (inject_artifacts globs the entire .libs tree).
+    root = project_dir / ".libs"
+    if root.exists():
+        shutil.rmtree(root)
+    dest = root / abi
+    dest.mkdir(parents=True, exist_ok=True)
+
+    for pattern in patterns:
+        hits = [m for d in search if d.is_dir() for m in sorted(d.glob(pattern))]
+        if not hits:
+            sys.exit(
+                f"[pyswiftkit-builder] bundle-libs entry {pattern!r} matched "
+                f"nothing for {abi}. Searched: "
+                + ", ".join(str(d) for d in search)
+            )
+        for hit in hits:
+            shutil.copy2(hit, dest / hit.name)
+            print(f"[pyswiftkit-builder] .libs/{abi}/{hit.name}")
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +670,12 @@ def inject_artifacts(wheel_path: Path, config: PSKConfig, project_dir: Path) -> 
     # the loader-relative rpath (@loader_path/.dylibs, $ORIGIN/.libs) still
     # resolves once installed.
     vendored = sorted(p for p in source_dir.glob(f"{LIB_SUBDIR}/**/*") if p.is_file())
-    if not artifacts and not vendored:
+    # Android's shared libs live at the wheel *root* rather than beside the
+    # extension, so several wheels merge into one site-packages/.libs/<abi>/.
+    # Staged by _stage_android_libs(); empty on every other platform.
+    root_libs_dir = project_dir / LIB_SUBDIR
+    root_libs = sorted(p for p in root_libs_dir.glob("**/*") if p.is_file())
+    if not artifacts and not vendored and not root_libs:
         return
 
     tmp = wheel_path.with_suffix(".tmp.whl")
@@ -586,6 +704,11 @@ def inject_artifacts(wheel_path: Path, config: PSKConfig, project_dir: Path) -> 
         to_inject = [(wheel_prefix + f.name, f) for f in artifacts]
         to_inject += [
             (wheel_prefix + str(f.relative_to(source_dir)), f) for f in vendored
+        ]
+        # No wheel_prefix: these land at the wheel root so every Android wheel
+        # merges into one site-packages/.libs/<abi>/.
+        to_inject += [
+            (str(f.relative_to(project_dir)), f) for f in root_libs
         ]
 
         for arc_name, fpath in to_inject:
