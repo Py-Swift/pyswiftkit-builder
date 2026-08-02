@@ -356,6 +356,34 @@ _ANDROID_ABIS = {
 }
 
 
+def _android_libpython(include_dir: str) -> tuple[Path, str]:
+    """Directory holding the target libpython, and the name to pass to `-l`.
+
+    cibuildwheel points `PYO3_CROSS_LIB_DIR` at the cross-compiled prefix's lib
+    directory for exactly this purpose; outside it, derive the sibling `lib` of
+    the include directory the headers already come from, so both paths describe
+    the same prefix.
+
+    The `-l` name is read off the file that is actually there rather than built
+    from the running interpreter's version, which is the *host* Python and free
+    to differ from the target's.
+    """
+    lib_dir = os.environ.get("PYO3_CROSS_LIB_DIR")
+    lib_path = Path(lib_dir) if lib_dir else Path(include_dir).parent.parent / "lib"
+
+    # libpython3.13.so, not the versionless libpython3.so symlink: that is the
+    # SONAME the interpreter image carries, so it is the name every other
+    # Android extension module resolves against at load time.
+    candidates = sorted(lib_path.glob("libpython3.*.so"))
+    if not candidates:
+        raise RuntimeError(
+            f"no libpython3.*.so in {lib_path} — an Android extension module has "
+            f"to link libpython (PEP 738), and it cannot be found. Set "
+            f"PYO3_CROSS_LIB_DIR to the target prefix's lib directory."
+        )
+    return lib_path, candidates[0].name[len("lib"):-len(".so")]
+
+
 def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product], plat: str) -> None:
     parts = plat.split("-")
     # The platform tag's last segment is Android's *ABI* name, not the LLVM
@@ -403,6 +431,7 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         patch_sdk_toolset(swift_bundle, arch, resource_dir)
 
     include_dir = os.environ.get("CPATH") or sysconfig.get_path("include")
+    py_lib_dir, py_lib_name = _android_libpython(include_dir)
 
     env = {
         **os.environ,
@@ -451,6 +480,14 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         # Mark Python headers as system includes so NDK sysroot headers
         # (stdint.h etc.) take priority over Python's cross-compiled copies.
         "-Xcc", f"-isystem{include_dir}",
+        # PEP 738: on Android an extension module must link libpython itself.
+        # There is no `-undefined dynamic_lookup` equivalent here, and the
+        # linker does not resolve a module's undefined CPython symbols against
+        # the interpreter image the way it does on Linux and macOS — without
+        # this, the module builds and then fails its first dlopen with
+        # "cannot locate symbol Py_Version".
+        "-Xlinker", f"-L{py_lib_dir}",
+        "-Xlinker", f"-l{py_lib_name}",
         *config.extra_swift_flags,
     ]
     print(
