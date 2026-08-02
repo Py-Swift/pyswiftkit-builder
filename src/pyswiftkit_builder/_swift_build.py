@@ -427,11 +427,10 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         )
     swift_bundle    = swift_sdks_base / f"{swift_sdk}.artifactbundle" / "swift-android"
     resource_dir    = swift_bundle / "swift-resources" / "usr" / "lib" / f"swift-{arch}"
-    if resource_dir.exists():
-        patch_sdk_toolset(swift_bundle, arch, resource_dir)
-
     include_dir = os.environ.get("CPATH") or sysconfig.get_path("include")
     py_lib_dir, py_lib_name = _android_libpython(include_dir)
+    if resource_dir.exists():
+        patch_sdk_toolset(swift_bundle, arch, resource_dir, py_lib_dir, py_lib_name)
 
     env = {
         **os.environ,
@@ -480,14 +479,9 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         # Mark Python headers as system includes so NDK sysroot headers
         # (stdint.h etc.) take priority over Python's cross-compiled copies.
         "-Xcc", f"-isystem{include_dir}",
-        # PEP 738: on Android an extension module must link libpython itself.
-        # There is no `-undefined dynamic_lookup` equivalent here, and the
-        # linker does not resolve a module's undefined CPython symbols against
-        # the interpreter image the way it does on Linux and macOS — without
-        # this, the module builds and then fails its first dlopen with
-        # "cannot locate symbol Py_Version".
-        "-Xlinker", f"-L{py_lib_dir}",
-        "-Xlinker", f"-l{py_lib_name}",
+        # The libpython link PEP 738 requires is not here but in the per-arch
+        # toolset written by patch_sdk_toolset above: -Xlinker would apply it to
+        # the host-side build tools too, and the host ld rejects an Android .so.
         *config.extra_swift_flags,
     ]
     print(
