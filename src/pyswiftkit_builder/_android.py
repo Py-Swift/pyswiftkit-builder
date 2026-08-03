@@ -16,19 +16,8 @@ import json
 from pathlib import Path
 
 
-def patch_sdk_toolset(sdk_bundle: Path, arch: str, resource_dir: Path,
-                      py_lib_dir: Path | None = None,
-                      py_lib_name: str | None = None) -> None:
-    """Write (or update) a per-arch toolset JSON and wire it into swift-sdk.json.
-
-    `py_lib_dir` / `py_lib_name` add the libpython link PEP 738 requires of an
-    Android extension module.  They belong here rather than on the `swift
-    build` command line because `-Xlinker` reaches *every* link in the build,
-    including the host-side macro plugins and build tools — handing an Android
-    .so to the host's ld fails with "unknown file type".  A per-arch toolset is
-    only ever applied to that arch's target triples, so the flags land on the
-    cross-compiled link and nowhere else.
-    """
+def patch_sdk_toolset(sdk_bundle: Path, arch: str, resource_dir: Path) -> None:
+    """Write (or update) a per-arch toolset JSON and wire it into swift-sdk.json."""
     toolset_name = f"swift-toolset-{arch}.json"
     toolset_path = sdk_bundle / toolset_name
 
@@ -52,15 +41,6 @@ def patch_sdk_toolset(sdk_bundle: Path, arch: str, resource_dir: Path,
         cleaned.append(opt)
     cleaned += ["-resource-dir", str(resource_dir)]
     toolset["swiftCompiler"]["extraCLIOptions"] = cleaned
-
-    # Rebuilt from the pristine base every call, so appending cannot accumulate
-    # duplicates across runs the way the swiftCompiler options above could.
-    if py_lib_dir is not None and py_lib_name is not None:
-        linker = toolset.setdefault("linker", {})
-        linker["extraCLIOptions"] = list(linker.get("extraCLIOptions", [])) + [
-            f"-L{py_lib_dir}", f"-l{py_lib_name}"
-        ]
-
     toolset_path.write_text(json.dumps(toolset, indent=2))
 
     # Point every triple for this arch at the new per-arch toolset

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import re
 import shutil
@@ -356,6 +357,28 @@ _ANDROID_ABIS = {
 }
 
 
+def _android_libpython_toolset(project_dir: Path, include_dir: str) -> Path:
+    """Write a build-local toolset carrying the libpython link, and return it.
+
+    Build-local, and passed with `--toolset`, because the alternatives both
+    misfire.  `-Xlinker` reaches the host-side build tools as well as the
+    cross-compiled target, and the host ld rejects an Android .so.  Writing the
+    flags into the Swift SDK bundle's own toolset scopes them correctly but the
+    bundle is *shared*: the flags outlive the build and are inherited by every
+    later `swift build` against that SDK — including unrelated ones — pointing
+    at a `-L` that by then is a deleted temporary directory.
+    """
+    lib_dir, lib_name = _android_libpython(include_dir)
+    toolset = {
+        "schemaVersion": "1.0",
+        "linker": {"extraCLIOptions": [f"-L{lib_dir}", f"-l{lib_name}"]},
+    }
+    path = project_dir / ".build" / "pyswiftkit-libpython-toolset.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(toolset, indent=2))
+    return path
+
+
 def _android_libpython(include_dir: str) -> tuple[Path, str]:
     """Directory holding the target libpython, and the name to pass to `-l`.
 
@@ -428,9 +451,10 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
     swift_bundle    = swift_sdks_base / f"{swift_sdk}.artifactbundle" / "swift-android"
     resource_dir    = swift_bundle / "swift-resources" / "usr" / "lib" / f"swift-{arch}"
     include_dir = os.environ.get("CPATH") or sysconfig.get_path("include")
-    py_lib_dir, py_lib_name = _android_libpython(include_dir)
     if resource_dir.exists():
-        patch_sdk_toolset(swift_bundle, arch, resource_dir, py_lib_dir, py_lib_name)
+        patch_sdk_toolset(swift_bundle, arch, resource_dir)
+
+    py_toolset = _android_libpython_toolset(project_dir, include_dir)
 
     env = {
         **os.environ,
@@ -479,9 +503,10 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         # Mark Python headers as system includes so NDK sysroot headers
         # (stdint.h etc.) take priority over Python's cross-compiled copies.
         "-Xcc", f"-isystem{include_dir}",
-        # The libpython link PEP 738 requires is not here but in the per-arch
-        # toolset written by patch_sdk_toolset above: -Xlinker would apply it to
-        # the host-side build tools too, and the host ld rejects an Android .so.
+        # Carries the libpython link PEP 738 requires. Not -Xlinker: that
+        # reaches the host-side build tools too, and the host ld rejects an
+        # Android .so ("unknown file type").
+        "--toolset", str(py_toolset),
         *config.extra_swift_flags,
     ]
     print(
