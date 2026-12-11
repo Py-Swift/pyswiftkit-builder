@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyswiftkit-builder"
-version = "0.1.0"
+version = "0.0.1"
 description = "PEP 517 build backend for Swift/PySwiftKit Python extension packages"
 readme = "README.md"
 license = {text = "MIT"}
