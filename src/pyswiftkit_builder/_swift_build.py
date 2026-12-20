@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -408,6 +409,56 @@ _ANDROID_ABIS = {
 }
 
 
+def _android_libpython_toolset(project_dir: Path, include_dir: str) -> Path:
+    """Write a build-local toolset carrying the libpython link, and return it.
+
+    Build-local, and passed with `--toolset`, because the alternatives both
+    misfire.  `-Xlinker` reaches the host-side build tools as well as the
+    cross-compiled target, and the host ld rejects an Android .so.  Writing the
+    flags into the Swift SDK bundle's own toolset scopes them correctly but the
+    bundle is *shared*: the flags outlive the build and are inherited by every
+    later `swift build` against that SDK — including unrelated ones — pointing
+    at a `-L` that by then is a deleted temporary directory.
+    """
+    lib_dir, lib_name = _android_libpython(include_dir)
+    toolset = {
+        "schemaVersion": "1.0",
+        "linker": {"extraCLIOptions": [f"-L{lib_dir}", f"-l{lib_name}"]},
+    }
+    path = project_dir / ".build" / "pyswiftkit-libpython-toolset.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(toolset, indent=2))
+    return path
+
+
+def _android_libpython(include_dir: str) -> tuple[Path, str]:
+    """Directory holding the target libpython, and the name to pass to `-l`.
+
+    cibuildwheel points `PYO3_CROSS_LIB_DIR` at the cross-compiled prefix's lib
+    directory for exactly this purpose; outside it, derive the sibling `lib` of
+    the include directory the headers already come from, so both paths describe
+    the same prefix.
+
+    The `-l` name is read off the file that is actually there rather than built
+    from the running interpreter's version, which is the *host* Python and free
+    to differ from the target's.
+    """
+    lib_dir = os.environ.get("PYO3_CROSS_LIB_DIR")
+    lib_path = Path(lib_dir) if lib_dir else Path(include_dir).parent.parent / "lib"
+
+    # libpython3.13.so, not the versionless libpython3.so symlink: that is the
+    # SONAME the interpreter image carries, so it is the name every other
+    # Android extension module resolves against at load time.
+    candidates = sorted(lib_path.glob("libpython3.*.so"))
+    if not candidates:
+        raise RuntimeError(
+            f"no libpython3.*.so in {lib_path} — an Android extension module has "
+            f"to link libpython (PEP 738), and it cannot be found. Set "
+            f"PYO3_CROSS_LIB_DIR to the target prefix's lib directory."
+        )
+    return lib_path, candidates[0].name[len("lib"):-len(".so")]
+
+
 def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product], plat: str) -> None:
     parts = plat.split("-")
     # The platform tag's last segment is Android's *ABI* name, not the LLVM
@@ -451,10 +502,11 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         )
     swift_bundle    = swift_sdks_base / f"{swift_sdk}.artifactbundle" / "swift-android"
     resource_dir    = swift_bundle / "swift-resources" / "usr" / "lib" / f"swift-{arch}"
+    include_dir = os.environ.get("CPATH") or sysconfig.get_path("include")
     if resource_dir.exists():
         patch_sdk_toolset(swift_bundle, arch, resource_dir)
 
-    include_dir = os.environ.get("CPATH") or sysconfig.get_path("include")
+    py_toolset = _android_libpython_toolset(project_dir, include_dir)
 
     env = {
         **os.environ,
@@ -503,6 +555,10 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         # Mark Python headers as system includes so NDK sysroot headers
         # (stdint.h etc.) take priority over Python's cross-compiled copies.
         *_python_header_flags(include_dir),
+        # Carries the libpython link PEP 738 requires. Not -Xlinker: that
+        # reaches the host-side build tools too, and the host ld rejects an
+        # Android .so ("unknown file type").
+        "--toolset", str(py_toolset),
         *config.extra_swift_flags,
     ]
     print(
