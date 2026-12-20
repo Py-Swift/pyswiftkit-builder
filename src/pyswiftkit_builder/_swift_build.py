@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,46 @@ class _Product:
     @property
     def install_as(self) -> str:
         return f"{self.name}.so"
+
+
+def _python_header_flags(include_dir: str) -> list[str]:
+    """Flags that make every compile read Python.h from the interpreter the
+    wheel is being built for, and from no other.
+
+    Three things go wrong without them, and none of them shows on Python 3.13:
+
+    * CPython.h (the CPython Swift package) includes the interpreter's own
+      "Python.h" only when PIP_MODE is defined for the compile. That package
+      defines it for its own C file. Swift code importing the module does not
+      get the define, so it read the Python 3.13 headers bundled with the
+      package, whichever Python the wheel was for. The layout of Python's
+      structures is not the same in every version, so a module built that way
+      for 3.14 or 3.15 has the wrong one.
+
+    * The include directory reached the compiler through the environment
+      (CPATH) only. SwiftPM does not notice that an environment variable
+      changed: build for one Python version, then for another in the same
+      checkout (which is what cibuildwheel does), and it reports the first
+      build "up to date" and hands back its objects. A flag is part of the
+      command, and a command that changed is run again.
+
+    * Running again is not enough. Clang keeps the compiled CPython module in
+      a cache inside .build and finds it by the macros on the command line,
+      not by the header search path. The module cached by a 3.13 build was
+      still "valid" for the 3.14 and 3.15 builds (the 3.13 headers it was made
+      from had not changed), so their Swift code was compiled against 3.13
+      all the same. PYSWIFTKIT_BUILDER_PYTHON_HEADERS is a macro nothing reads:
+      it names the include directory, so each one gets its own cache entry.
+
+    -isystem rather than -I, so that when cross-compiling the SDK's own
+    headers (stdint.h and friends) still come before Python's copies.
+    """
+    headers_key = hashlib.sha256(include_dir.encode()).hexdigest()[:16]
+    return [
+        "-Xcc", "-DPIP_MODE",
+        "-Xcc", f"-isystem{include_dir}",
+        "-Xcc", f"-DPYSWIFTKIT_BUILDER_PYTHON_HEADERS={headers_key}",
+    ]
 
 
 def build_swift(project_dir: Path, config: PSKConfig) -> None:
@@ -119,6 +160,7 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
             *arch_flags,
             # Resolve Python symbols from the running interpreter at load time.
             "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup",
+            *_python_header_flags(include_dir),
             *config.extra_swift_flags,
         ]
         print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}"
@@ -189,9 +231,18 @@ def _build_macos(project_dir: Path, config: PSKConfig, products: list[_Product])
 # Defining the macro for every C compilation unit makes them agree.
 # _DEFAULT_SOURCE comes along because _XOPEN_SOURCE on its own switches off
 # __USE_MISC, hiding the GNU/BSD extensions dispatch and Foundation use.
+#
+# _FILE_OFFSET_BITS=64 is the same story for `struct stat` on aarch64, where
+# glibc declares st_ino as __ino64_t with it and __ino_t without. pyconfig.h
+# defines it, so again the CPython module and the rest disagree:
+#
+#   error: 'stat' has different definitions in different modules; first
+#          difference is definition in module 'CPython' found field 'st_ino'
+#          with type '__ino64_t'
 _GLIBC_FEATURE_MACROS = [
     "-Xcc", "-D_XOPEN_SOURCE=700",
     "-Xcc", "-D_DEFAULT_SOURCE",
+    "-Xcc", "-D_FILE_OFFSET_BITS=64",
 ]
 
 
@@ -228,6 +279,7 @@ def _build_linux(project_dir: Path, config: PSKConfig, products: list[_Product])
         "-c", config.build_config,
         "--enable-experimental-prebuilts",
         *_GLIBC_FEATURE_MACROS,
+        *_python_header_flags(include_dir),
         *config.extra_swift_flags,
     ]
     print(f"[pyswiftkit-builder] swift build  products={names}  config={config.build_config}"
@@ -294,7 +346,7 @@ def _build_ios(project_dir: Path, config: PSKConfig, products: list[_Product], p
         "--swift-sdk", triple,
         "--disable-sandbox",
         "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup",
-        "-Xcc", f"-isystem{include_dir}",
+        *_python_header_flags(include_dir),
         *config.extra_swift_flags,
     ]
     print(f"[pyswiftkit-builder] swift build  products={names}  triple={triple}  CPATH={include_dir}")
@@ -502,7 +554,7 @@ def _build_android(project_dir: Path, config: PSKConfig, products: list[_Product
         "-Xswiftc", "-Onone",
         # Mark Python headers as system includes so NDK sysroot headers
         # (stdint.h etc.) take priority over Python's cross-compiled copies.
-        "-Xcc", f"-isystem{include_dir}",
+        *_python_header_flags(include_dir),
         # Carries the libpython link PEP 738 requires. Not -Xlinker: that
         # reaches the host-side build tools too, and the host ld rejects an
         # Android .so ("unknown file type").
