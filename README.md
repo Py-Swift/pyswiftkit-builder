@@ -107,6 +107,16 @@ Supported platform keys: `android`, `macos`, `ios`, `windows`, `linux`.
 
 ---
 
+## Python versions
+
+One checkout can be built for several Python versions in turn, which is what
+cibuildwheel does with `build = "cp313-* cp314-* cp315-*"`. Nothing has to be
+set for that. Every `swift build` is told to read `Python.h` from the
+interpreter the wheel is being built for, and no build reuses what another
+Python version compiled. Each version is a full Swift build.
+
+---
+
 ## All `[tool.pyswiftkit]` options
 
 | Key                  | Default                        | Description |
